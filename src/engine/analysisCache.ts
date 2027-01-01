@@ -14,7 +14,7 @@ export async function fileFingerprint(file: File): Promise<string> {
   const combined=new Uint8Array(first.byteLength+last.byteLength);
   combined.set(new Uint8Array(first));combined.set(new Uint8Array(last),first.byteLength);
   const hash=await crypto.subtle.digest('SHA-256',combined);
-  return `v2:${file.size}:${file.lastModified}:${Array.from(new Uint8Array(hash)).map(n=>n.toString(16).padStart(2,'0')).join('')}`;
+  return `v3:${file.size}:${file.lastModified}:${Array.from(new Uint8Array(hash)).map(n=>n.toString(16).padStart(2,'0')).join('')}`;
 }
 export async function readAnalysis(key:string):Promise<MusicFeatures|null> {
   const db=await openDB();

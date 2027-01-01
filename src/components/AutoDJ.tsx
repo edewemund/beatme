@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { AudioEngine, DeckId, DeckInfo } from '../engine/AudioEngine';
+import { CLEAR_BEAT } from '../engine/bpm';
+import { shrink } from '../engine/samples';
 import { formatTime } from '../engine/math';
 import type { MusicFeatures } from '../engine/musicAnalysis';
 import { fileFingerprint, readAnalysis, writeAnalysis } from '../engine/analysisCache';
@@ -8,6 +10,8 @@ type Track = { id: number; file: File; bpm: number | null; confidence: number; f
 type Phase = 'idle'|'loading'|'playing'|'transition';
 const other = (id: DeckId): DeckId => id === 'A' ? 'B' : 'A';
 const oppositePosition = (id: DeckId) => id === 'A' ? 0 : 1;
+/** Auto-DJ changes a song's speed by at most this much, so nothing sounds sped up. */
+const MAX_STRETCH = 1.08;
 const trackKey = (f: File) => `${f.name}|${f.size}|${f.lastModified}`;
 
 export function AutoDJ({ engine, notify }: { engine: AudioEngine; notify: (text: string) => void }) {
@@ -36,6 +40,8 @@ export function AutoDJ({ engine, notify }: { engine: AudioEngine; notify: (text:
   const workerRefs = useRef<Set<Worker>>(new Set());
   function setQueue(next: Track[]) { tracksRef.current = next; setTracks(next); }
   function markPlayed(id: number) { if (!playedRef.current.includes(id)) { playedRef.current = [...playedRef.current,id]; setPlayed([...playedRef.current]); } }
+  /** Songs often finish with seconds of silence; mix out before that. */
+  function songEnd(deck: DeckId) { const length=engine.decks[deck].duration; return Math.min(length,activeTrackRef.current?.features?.end??length); }
   function setMode(p: Phase) { phaseRef.current=p; setPhase(p); }
   function stop(message='Auto-DJ stopped. Manual controls are available.') {
     enabledRef.current=false; setEnabled(false); epochRef.current++;
@@ -55,10 +61,7 @@ export function AutoDJ({ engine, notify }: { engine: AudioEngine; notify: (text:
       if (!features) {
         const data = await track.file.arrayBuffer();
         const buffer = await engine.context.decodeAudioData(data);
-        const stride = Math.max(1,Math.floor(buffer.sampleRate/11025));
-        const raw = buffer.getChannelData(0);
-        const sampled = new Float32Array(Math.ceil(raw.length/stride));
-        for(let i=0;i<sampled.length;i++) sampled[i]=raw[i*stride] ?? 0;
+        const small = shrink(buffer);
         features = await new Promise<MusicFeatures>((resolve,reject)=>{
           const worker = new Worker(new URL('../engine/musicAnalysis.worker.ts',import.meta.url),{type:'module'});
           workerRefs.current.add(worker);
@@ -68,7 +71,7 @@ export function AutoDJ({ engine, notify }: { engine: AudioEngine; notify: (text:
             else reject(new Error(e.data.error??'Analysis failed'));
           };
           worker.onerror=()=>{workerRefs.current.delete(worker);worker.terminate();reject(new Error('Worker failed'));};
-          worker.postMessage({samples:sampled,sampleRate:buffer.sampleRate/stride},[sampled.buffer]);
+          worker.postMessage(small,[small.samples.buffer]);
         });
         if(cacheKey)try {await writeAnalysis(cacheKey,features);}catch{/* Cache is best effort */}
       }
@@ -99,10 +102,10 @@ export function AutoDJ({ engine, notify }: { engine: AudioEngine; notify: (text:
     if(!referenceBpm)return remaining[0];
     // Prefer reliable BPM matches within a moderate tempo adjustment; otherwise preserve queue order.
     const scored=remaining.map((t,i)=>{
-      if(!t.bpm || t.confidence<0.12)return {t,i,score:1000+i};
+      if(!t.bpm || t.confidence<CLEAR_BEAT)return {t,i,score:1000+i};
       const ratios=[t.bpm,t.bpm*2,t.bpm/2].map(b=>Math.abs(Math.log(b/referenceBpm)));
       const delta=Math.min(...ratios);
-      return {t,i,score:delta<=Math.log(1.12)?delta*100+i*0.02:200+delta*100+i*0.02};
+      return {t,i,score:delta<=Math.log(MAX_STRETCH)?delta*100+i*0.02:200+delta*100+i*0.02};
     });
     scored.sort((a,b)=>a.score-b.score);
     return scored[0].t;
@@ -116,7 +119,7 @@ export function AutoDJ({ engine, notify }: { engine: AudioEngine; notify: (text:
     try {
       if(!await engine.load(deck,next.file))throw new Error('another track was loaded on that deck');
       if(token!==epochRef.current || !enabledRef.current)return false;
-      if(next.bpm) engine.setAnalysis(deck,{bpm:next.bpm,confidence:next.confidence,firstBeat:next.firstBeat,interval:60/next.bpm});
+      if(next.bpm) engine.setAnalysis(deck,{bpm:next.bpm,confidence:next.confidence,firstBeat:next.firstBeat,interval:60/next.bpm,beats:next.features?.beats,steady:next.features?.steady});
       engine.clearLoop(deck);
       engine.setTempo(deck,0);
       pendingTrackRef.current=next;preparedRef.current=engine.getInfo(deck)??null;
@@ -164,11 +167,15 @@ export function AutoDJ({ engine, notify }: { engine: AudioEngine; notify: (text:
     engine.decks[to].seek(Math.max(0,Math.min(entry,engine.decks[to].duration-2)));
     preparedRef.current=null;if(incomingTrack)markPlayed(incomingTrack.id);
     engine.setCrossfader(oppositePosition(from));
-    // Match the beat last: it nudges the entry point by less than a beat, and refuses if the tempos are too far apart.
-    if(engine.getBpm(to) && reference) engine.syncTo(to,from);
     try { await engine.decks[to].play(); } catch {stop('Incoming track could not start.');return;}
     if(token!==epochRef.current)return;
-    const seconds=Math.min(durationRef.current,Math.max(2,(engine.decks[from].duration-engine.decks[from].position)/engine.decks[from].playbackRate));
+    // Match the beat while both songs run and the new one is still silent.
+    const bpm=engine.getBpm(to);
+    if(bpm && reference && engine.hasClearBeat(to) && engine.hasClearBeat(from)) {
+      const stretch=Math.min(...[1,2,.5].map(f=>Math.abs(Math.log(reference*f/bpm))));
+      if(stretch<=Math.log(MAX_STRETCH)) engine.syncTo(to,from);
+    }
+    const seconds=Math.min(durationRef.current,Math.max(2,(songEnd(from)-engine.decks[from].position)/engine.decks[from].playbackRate));
     transitionRef.current={start:performance.now(),from:oppositePosition(from),to:oppositePosition(to),seconds};
     setMode('transition');setDetail(`Mixing Deck ${from} → Deck ${to} at ${engine.getEffectiveBpm(to)?.toFixed(1)??'?'} BPM over ${seconds.toFixed(0)} seconds.`);
   }
@@ -178,7 +185,7 @@ export function AutoDJ({ engine, notify }: { engine: AudioEngine; notify: (text:
       const tr=transitionRef.current;
       if(tr) {
         const fraction=Math.min(1,(performance.now()-tr.start)/(tr.seconds*1000));
-        engine.setCrossfader(tr.from+(tr.to-tr.from)*fraction);
+        engine.setCrossfader(tr.from+(tr.to-tr.from)*fraction,fraction<1?.06:.012);
         if(fraction>=1) {
           const previous=currentRef.current;
           engine.decks[previous].pause();currentRef.current=other(previous);activeTrackRef.current=pendingTrackRef.current;
@@ -189,21 +196,27 @@ export function AutoDJ({ engine, notify }: { engine: AudioEngine; notify: (text:
       }
       if(phaseRef.current!=='playing')return;
       const deck=engine.decks[currentRef.current];
-      const remaining=(deck.duration-deck.position)/deck.playbackRate;
+      // The song was sped up or slowed down to match the last one; ease it back to normal.
+      if(deck.playbackRate!==1) {
+        const gap=1-deck.playbackRate, move=Math.sign(gap)*Math.min(Math.abs(gap),.0005);
+        engine.setTempo(currentRef.current,Math.abs(gap)<.0005?0:(deck.playbackRate+move-1)*100);
+      }
+      const end=songEnd(currentRef.current);
+      const remaining=(end-deck.position)/deck.playbackRate;
       const hasNext=tracksRef.current.some(t=>!playedRef.current.includes(t.id));
       // Prefer a 16-beat phrase boundary in the final part of the outgoing song.
       // On low-confidence tracks, fall back to a near-end crossfade.
       const bpm=engine.getEffectiveBpm(currentRef.current);
       const currentTrack=activeTrackRef.current;
-      const reliable=!!(bpm && currentTrack && currentTrack.confidence>=0.12);
+      const reliable=!!(bpm && currentTrack && currentTrack.confidence>=CLEAR_BEAT);
       const interval=bpm ? 60/bpm : 0;
       const phrase=interval*16;
-      const target=Math.max(0,deck.duration-durationRef.current-2);
+      const target=Math.max(0,end-durationRef.current-2);
       let planned=target;
       if(reliable && phrase>0) {
         const anchor=currentTrack!.firstBeat;
         planned=anchor+Math.floor((target-anchor)/phrase)*phrase;
-        if(planned<Math.max(0,deck.duration-50))planned=target;
+        if(planned<Math.max(0,end-50))planned=target;
       }
       const next=other(currentRef.current);
       const prepared=preparedRef.current!==null && preparedRef.current===engine.getInfo(next);

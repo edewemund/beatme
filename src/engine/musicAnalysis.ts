@@ -1,7 +1,8 @@
-import { estimateBpm } from './bpm.ts';
+import { beatNear, CLEAR_BEAT, estimateBpm } from './bpm.ts';
 
 export type MusicFeatures = {
-  version: 1; bpm: number | null; confidence: number; firstBeat: number; cue: number;
+  version: 2; bpm: number | null; confidence: number; firstBeat: number; beats: number[]; steady: boolean; cue: number;
+  /** Where the music fades into silence, in seconds. */ end: number;
   duration: number; energy: number[]; energySeconds: number;
   phraseCandidates: number[]; onsetCandidates: number[];
   energyProfile: 'low'|'medium'|'high'|'unknown';
@@ -35,13 +36,13 @@ export function analyseMusic(samples: Float32Array, sampleRate: number): MusicFe
     const phraseSeconds = 16 * 60 / beat.bpm;
     for (let t=Math.max(0,beat.firstBeat);t<duration;t+=phraseSeconds) phraseCandidates.push(Number(t.toFixed(2)));
   }
-  let cue = 0, best = Infinity;
-  for (const t of phraseCandidates) {
-    if (t > Math.min(duration*.35,90) || t + 8*60/(beat?.bpm ?? 120)>duration) break;
-    const index = Math.floor(t/stepSeconds);
-    const avg = energy.slice(index,index+4).reduce((a,b)=>a+b,0)/Math.max(1,energy.slice(index,index+4).length);
-    const score = avg + 0.002*t/Math.max(1,duration);
-    if (score<best) {best=score;cue=t;}
-  }
-  return {version:1,bpm:beat?.bpm??null,confidence:beat?.confidence??0,firstBeat:beat?.firstBeat??0,cue,duration,energy,energySeconds:stepSeconds,phraseCandidates,onsetCandidates,energyProfile,moodHint,source:'browser'};
+  // Skip silence at both ends: start on the first beat you can hear, and mix out before the song has faded away.
+  const audible = (p90 || Math.max(0, ...energy)) * .12;
+  const first = Math.max(0, energy.findIndex(v => v > audible));
+  let last = energy.length; while (last > first + 1 && energy[last - 1] <= audible) last--;
+  const end = Math.min(duration, last * stepSeconds);
+  let cue = 0;
+  if (beat && beat.confidence >= CLEAR_BEAT) { const near = beatNear(beat, first, beat.bpm); cue = Math.max(0, near.beat < first - .05 ? near.beat + near.interval : near.beat); }
+  else if (first > 1) cue = first;
+  return {version:2,bpm:beat?.bpm??null,confidence:beat?.confidence??0,firstBeat:beat?.firstBeat??0,beats:beat?.beats??[],steady:beat?.steady??true,cue,end,duration,energy,energySeconds:stepSeconds,phraseCandidates,onsetCandidates,energyProfile,moodHint,source:'browser'};
 }

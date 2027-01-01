@@ -15,7 +15,8 @@ Your songs play on your own computer and are never uploaded. There is no account
 ## What it does
 
 - Two decks with waveforms, tempo control, volume and a crossfader
-- Finds each song's BPM and lines up the beats when you press SYNC
+- Finds each song's BPM and lines up the beats when you press SYNC, including songs recorded without a metronome
+- Brings quiet and loud songs to a similar volume
 - Three-band EQ and a filter on each deck
 - Beat loops from 1/8 of a beat to 16 beats, and four hot cues
 - Auto-DJ: picks the queued song with the closest tempo, matches the beat and crossfades
@@ -38,9 +39,9 @@ Then open http://localhost:5173. `npm test` runs the tests and `npm run build` m
 
 ## How it works
 
-The sound runs on the browser's Web Audio API. Each deck goes through its own volume, EQ and filter, then into the crossfader.
+The sound runs on the browser's Web Audio API. Each deck goes through its own volume, EQ and filter, then into the crossfader and a limiter that stops loud parts from crackling.
 
-To find the BPM, a background worker looks for sudden jumps in loudness and checks which spacing between them repeats best. Auto-DJ uses that result to choose the next song and the point where it comes in. This is ordinary signal processing, with no AI model involved.
+To find the BPM, a background worker splits the song into 24 frequency bands, looks for sudden jumps in each one and checks which spacing repeats best. Then it walks through the song and marks every beat, so SYNC can follow a band that speeds up or slows down. Auto-DJ uses that result to choose the next song and the point where it comes in. This is ordinary signal processing, with no AI model involved.
 
 | Folder | What's inside |
 | --- | --- |
@@ -50,7 +51,7 @@ To find the BPM, a background worker looks for sudden jumps in loudness and chec
 
 ## Good to know
 
-- BPM is an estimate. It works best on songs with a steady drum beat, and very fast songs can read at half speed. You can type the right BPM on the deck.
-- Changing the tempo also changes the pitch.
+- BPM is an estimate. It works best on songs with drums, and very fast songs can read at half speed. If the deck says it is only a guess, type the right BPM to use SYNC.
+- Changing the tempo also changes the pitch. Auto-DJ changes a song's speed by 8% at most and eases it back to normal after the mix.
+- SYNC lines up beats, not bars. If the drums feel turned around, move one deck by a beat.
 - Hot cues and the queue are cleared when you reload the page.
-- There is no limiter yet, so big EQ boosts on loud songs can distort.

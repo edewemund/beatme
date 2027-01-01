@@ -47,7 +47,7 @@ export default function App() {
         if (!engine.getInfo(activeDeck)) { setMessage(`Load a track into Deck ${activeDeck} first.`); return; }
         const otherDeck: DeckId = activeDeck === 'A' ? 'B' : 'A';
         engine.decks[otherDeck].pause();
-        void engine.decks[activeDeck].play().then(() =>
+        void engine.play(activeDeck).then(() =>
           setMessage(`Deck ${activeDeck} playing; Deck ${otherDeck} paused. Stop Auto-DJ before using manual shortcuts.`)
         ).catch(() => setMessage('Playback blocked. Click Enable audio.'));
         return;
@@ -57,7 +57,7 @@ export default function App() {
         event.preventDefault();
         if (!engine.getInfo(activeDeck)) { setMessage(`Load a track into Deck ${activeDeck} first.`); return; }
         if (deck.state === 'playing') deck.pause();
-        else void deck.play().catch(()=>setMessage('Playback blocked. Click Enable audio.'));
+        else void engine.play(activeDeck).catch(()=>setMessage('Playback blocked. Click Enable audio.'));
         return;
       }
       if (event.shiftKey && /^[1-3]$/.test(event.code.replace('Digit',''))) {

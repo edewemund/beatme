@@ -1,12 +1,16 @@
 import { DeckTransport } from './DeckTransport.ts';
 import { clamp, crossfaderGains } from './math.ts';
-import type { BeatAnalysis } from './bpm';
+import { beatNear, CLEAR_BEAT } from './bpm.ts';
+import type { BeatAnalysis } from './bpm.ts';
+import { levelGain, shrink } from './samples.ts';
 
 export type DeckId = 'A' | 'B';
 export interface DeckInfo { id: number; name: string; duration: number; warning?: string; peaks: number[]; analysis?: BeatAnalysis | null; manualBpm?: number; }
 export class AudioEngine {
   readonly context: AudioContext;
   readonly decks: Record<DeckId, DeckTransport>;
+  /** Evens out quiet and loud songs before the faders. */
+  private readonly level: Record<DeckId, GainNode>;
   private readonly channel: Record<DeckId, GainNode>;
   private readonly fade: Record<DeckId, GainNode>;
   private readonly master: GainNode;
@@ -22,12 +26,16 @@ export class AudioEngine {
   private readonly cues: Record<DeckId,Array<number|null>> = {A:[null,null,null,null],B:[null,null,null,null]};
   private readonly info: Partial<Record<DeckId, DeckInfo>> = {};
   private readonly listeners = new Set<() => void>();
+  /** Decks that were matched to the other one and should line up again when they start. */
+  private readonly synced: Record<DeckId, boolean> = {A:false,B:false};
   private x = 0.5;
   private readonly analysisTokens: Record<DeckId,number> = {A:0,B:0};
   private readonly loadRequests: Record<DeckId,number> = {A:0,B:0};
   private readonly volume: Record<DeckId, number> = { A: 0.85, B: 0.85 };
   constructor() {
-    this.context = new AudioContext({ latencyHint: 'interactive' });
+    // 'interactive' asks for the smallest buffer, which crackles when a laptop is busy.
+    this.context = new AudioContext({ latencyHint: 'balanced' });
+    this.level = { A: this.context.createGain(), B: this.context.createGain() };
     this.channel = { A: this.context.createGain(), B: this.context.createGain() };
     this.fade = { A: this.context.createGain(), B: this.context.createGain() };
     this.master = this.context.createGain();
@@ -35,7 +43,7 @@ export class AudioEngine {
     this.eq = {A:makeEq(),B:makeEq()};
     this.lowpass = {A:this.context.createBiquadFilter(),B:this.context.createBiquadFilter()};
     this.highpass = {A:this.context.createBiquadFilter(),B:this.context.createBiquadFilter()};
-    // Headroom for two decks. There is no limiter, so large EQ boosts can still clip.
+    // Headroom for two decks; the limiter below catches what still goes over.
     this.master.gain.value = 0.7;
     for (const id of ['A','B'] as DeckId[]) {
       const e=this.eq[id];
@@ -44,14 +52,29 @@ export class AudioEngine {
       e.high.type='highshelf';e.high.frequency.value=4000;
       this.lowpass[id].type='lowpass';this.lowpass[id].frequency.value=20000;this.lowpass[id].Q.value=0.7;
       this.highpass[id].type='highpass';this.highpass[id].frequency.value=10;this.highpass[id].Q.value=0.7;
-      this.channel[id].connect(e.low);e.low.connect(e.mid);e.mid.connect(e.high);
+      this.level[id].connect(this.channel[id]);this.channel[id].connect(e.low);e.low.connect(e.mid);e.mid.connect(e.high);
       e.high.connect(this.lowpass[id]);this.lowpass[id].connect(this.highpass[id]);this.highpass[id].connect(this.fade[id]);this.fade[id].connect(this.master);
       this.channel[id].gain.value = this.volume[id];
     }
-    this.master.connect(this.context.destination);
-    this.decks = { A: new DeckTransport(this.context, this.channel.A), B: new DeckTransport(this.context, this.channel.B) };
+    this.connectLimiter();
+    this.decks = { A: new DeckTransport(this.context, this.level.A), B: new DeckTransport(this.context, this.level.B) };
     this.setCrossfader(0.5);
     for (const id of ['A','B'] as DeckId[]) this.decks[id].onEnded(() => this.emit());
+  }
+  /** Turns loud peaks down smoothly, then rounds off anything left, so boosts never crackle. */
+  private connectLimiter(): void {
+    const limiter = this.context.createDynamicsCompressor();
+    limiter.threshold.value = -3; limiter.knee.value = 0; limiter.ratio.value = 20;
+    limiter.attack.value = .002; limiter.release.value = .15;
+    // Browsers add make-up gain to a compressor; take it out so normal music keeps its level.
+    const trim = this.context.createGain(); trim.gain.value = Math.pow(10, -(3 - 3 / 20) * .6 / 20) / 2;
+    const round = this.context.createWaveShaper(), curve = new Float32Array(4097);
+    for (let i = 0; i < curve.length; i++) {
+      const x = (i / 2048 - 1) * 2, size = Math.abs(x);
+      curve[i] = size <= .8 ? x : Math.sign(x) * (.8 + .19 * Math.tanh((size - .8) / .19));
+    }
+    round.curve = curve; round.oversample = '2x';
+    this.master.connect(limiter); limiter.connect(trim); trim.connect(round); round.connect(this.context.destination);
   }
   subscribe(fn: () => void): () => void { this.listeners.add(fn); return () => { this.listeners.delete(fn); }; }
   private emit(): void { for (const fn of this.listeners) fn(); }
@@ -59,12 +82,12 @@ export class AudioEngine {
   getInfo(id: DeckId): DeckInfo | undefined { return this.info[id]; }
   getVolume(id: DeckId): number { return this.volume[id]; }
   async unlock(): Promise<void> { await this.context.resume(); this.emit(); }
-  setCrossfader(position: number): void {
+  setCrossfader(position: number, glide = 0.012): void {
     this.x = clamp(position);
     const [a,b] = crossfaderGains(this.x);
     const now = this.context.currentTime;
     for (const [id, gain] of [['A',a],['B',b]] as const) {
-      this.fade[id].gain.setTargetAtTime(gain, now, 0.012);
+      this.fade[id].gain.setTargetAtTime(gain, now, glide);
     }
     this.emit();
   }
@@ -102,8 +125,9 @@ export class AudioEngine {
     const bpm=this.getBpm(id);
     if(!bpm)return 'Wait for BPM analysis or enter BPM manually before setting a beat loop.';
     // BPM is measured in source-time. Playback rate is applied by the transport.
-    const duration=beats*60/bpm;
-    const start=deck.position;const end=Math.min(deck.duration,start+duration);
+    const start=deck.position, analysis=this.info[id]!.analysis;
+    const duration=beats*(analysis?beatNear(analysis,start,bpm).interval:60/bpm);
+const end=Math.min(deck.duration,start+duration);
     if(end-start < .008 || end-start < duration*.8)return 'Not enough track remaining to create a loop.';
     this.loops[id]={start,end,beats};
     deck.setLoop(start,end,this.loopSpeed[id],this.loopMode[id]);
@@ -130,27 +154,51 @@ export class AudioEngine {
     this.info[id]!.manualBpm=bpm; this.emit();
   }
   setTempo(id: DeckId, percent: number): void {
-    this.decks[id].setRate(1+clamp(percent,-20,20)/100); this.emit();
+    this.synced[id]=false;this.decks[id].setRate(1+clamp(percent,-20,20)/100); this.emit();
+  }
+  /** Starts a deck. One that was matched with SYNC lines its beat up again, whenever you press Play. */
+  async play(id: DeckId): Promise<void> {
+    const other: DeckId = id === 'A' ? 'B' : 'A';
+    await this.decks[id].play();
+    if (this.decks[id].state === 'playing' && this.decks[other].state === 'playing' && (this.synced[id] || this.synced[other])) this.alignBeat(id, other);
+    this.emit();
+  }
+  /** False when the tempo of a song is only a guess and was not typed in by hand. */
+  hasClearBeat(id: DeckId): boolean { const i = this.info[id]; return !!i && (i.manualBpm !== undefined || (i.analysis?.confidence ?? 0) >= CLEAR_BEAT); }
+  private beatAt(id: DeckId): { beat: number; interval: number } {
+    const position = this.decks[id].position, bpm = this.getBpm(id)!, analysis = this.info[id]?.analysis;
+    return analysis ? beatNear(analysis, position, bpm) : { beat: 0, interval: 60 / bpm };
+  }
+  /** 87 BPM fits 174 BPM: count every second beat when that is the closer match. */
+  private tempoFactor(target: number, reference: number): number {
+    return [1,2,.5].reduce((best,f)=>Math.abs(Math.log(reference*f/target))<Math.abs(Math.log(reference*best/target))-1e-9?f:best,1);
+  }
+  /** Moves the target by less than a beat so both decks hit together. */
+  private alignBeat(target: DeckId, reference: DeckId): void {
+    const a=this.beatAt(reference), b=this.beatAt(target), deck=this.decks[target];
+    const factor=this.tempoFactor(60/b.interval*deck.playbackRate,60/a.interval*this.decks[reference].playbackRate);
+    const beats=(this.decks[reference].position-a.beat)/(a.interval/factor);
+    const phase=(beats-Math.floor(beats))*b.interval;
+    let goal=b.beat+phase+Math.round((deck.position-b.beat-phase)/b.interval)*b.interval;
+    if(goal<0) goal+=b.interval;
+    deck.seek(goal);
   }
   syncTo(target: DeckId, reference: DeckId): string {
-    const sourceBpm=this.getBpm(target), refBpm=this.getBpm(reference), refEffective=this.getEffectiveBpm(reference);
-    const targetInfo=this.info[target], refInfo=this.info[reference];
-    if(!sourceBpm || !refBpm || !refEffective || !targetInfo || !refInfo) return 'Wait for BPM analysis, or enter the BPM on both decks first.';
-    // An 87 BPM track fits a 174 BPM one: count every second beat when that is the closer match.
-    const factor=[1,2,.5].reduce((best,f)=>Math.abs(Math.log(refEffective*f/sourceBpm))<Math.abs(Math.log(refEffective*best/sourceBpm))-1e-9?f:best,1);
-    const rate=refEffective*factor/sourceBpm;
-    if(rate < 0.8 || rate > 1.2) return 'These tracks are more than 20% apart in tempo. Correct the BPM or choose closer tracks.';
+    if(!this.info[target] || !this.info[reference]) return 'Load a song on both decks first.';
+    for(const id of [target,reference]) {
+      if(this.info[id]!.analysis===undefined && !this.info[id]!.manualBpm) return `Still finding the beat on Deck ${id}. Try again in a moment.`;
+      if(!this.hasClearBeat(id)) return `Deck ${id} has no clear beat to match. Type its BPM under "Correct BPM" first.`;
+    }
+    const a=this.beatAt(reference), b=this.beatAt(target);
+    const wanted=60/a.interval*this.decks[reference].playbackRate, own=60/b.interval;
+    const factor=this.tempoFactor(own,wanted), rate=wanted*factor/own;
+    if(rate < 0.8 || rate > 1.2) return 'These songs are more than 20% apart in tempo. Correct the BPM or choose closer songs.';
     this.decks[target].setRate(rate);
-    // Positions are in track time, so each deck's beat length comes from its own unadjusted BPM.
-    const refInterval=60/(refBpm*factor), targetInterval=60/sourceBpm;
-    const refBeats=(this.decks[reference].position-(refInfo.analysis?.firstBeat ?? 0))/refInterval;
-    const phase=(refBeats-Math.floor(refBeats))*targetInterval;
-    const targetFirst=(targetInfo.analysis?.firstBeat ?? 0)+phase;
-    let beat=Math.round((this.decks[target].position-targetFirst)/targetInterval);
-    if(targetFirst+beat*targetInterval<0) beat++;
-    this.decks[target].seek(targetFirst+beat*targetInterval);
+    this.alignBeat(target,reference);
+    this.synced[target]=true;this.synced[reference]=false;
     this.emit();
-    return `Deck ${target} matched to Deck ${reference} at ${(refEffective*factor).toFixed(1)} BPM. Beat alignment is approximate.`;
+    const shift=Math.abs(rate-1)>.06?' The pitch changes noticeably at this much tempo change.':'';
+    return `Deck ${target} matched to Deck ${reference} at ${(wanted*factor).toFixed(1)} BPM.${shift}`;
   }
   /** Resolves to false if a newer track was picked for this deck, or it was cleared, while this one was decoding. */
   async load(id: DeckId, file: File): Promise<boolean> {
@@ -167,6 +215,7 @@ export class AudioEngine {
     if (buffer.duration > 600) throw new Error('Tracks can be up to 10 minutes long.');
     // Prevent replacing the current deck until the new file is fully decoded and validated.
     const token=++this.analysisTokens[id];
+    this.synced.A=false;this.synced.B=false;
     this.decks[id].setRate(1);
     this.clearLoop(id);this.cues[id]=[null,null,null,null];
     this.decks[id].load(buffer);
@@ -174,18 +223,16 @@ export class AudioEngine {
       warning: buffer.duration > 480 ? 'Long track: higher memory usage.' : undefined,
       peaks: calculatePeaks(buffer) };
     this.emit();
-    // Transfer a downsampled copy to a worker, avoiding CPU-heavy BPM work on the UI thread.
-    const stride=Math.max(1,Math.floor(buffer.sampleRate/11025));
-    const raw=buffer.getChannelData(0);
-    const sampled=new Float32Array(Math.ceil(raw.length/stride));
-    for(let i=0;i<sampled.length;i++) sampled[i]=raw[i*stride] ?? 0;
+    const small=shrink(buffer);
+    this.level[id].gain.setValueAtTime(levelGain(small.samples,small.sampleRate),this.context.currentTime+.03);
+    // Hand a small copy to a worker, so finding the beat does not freeze the page.
     const worker=new Worker(new URL('./bpm.worker.ts',import.meta.url),{type:'module'});
     worker.onmessage=(event:MessageEvent<BeatAnalysis|null>)=>{
       if(this.analysisTokens[id]===token && this.info[id]) { this.info[id]!.analysis=event.data; this.emit(); }
       worker.terminate();
     };
     worker.onerror=()=>{worker.terminate(); if(this.analysisTokens[id]===token && this.info[id]) { this.info[id]!.analysis=null; this.emit(); }};
-    worker.postMessage({samples:sampled,sampleRate:buffer.sampleRate/stride},[sampled.buffer]);
+    worker.postMessage(small,[small.samples.buffer]);
     return true;
   }
   remove(id: DeckId): void {
